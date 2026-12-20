@@ -1,0 +1,33 @@
+name: Deploy via GitOps (build-0)
+
+# Builda e publica webhook-broadcaster no registry.build-0 e atualiza forte-gitops.
+on:
+  workflow_dispatch:
+    inputs:
+      wait_rollout:
+        description: "Aguardar ArgoCD/Rollouts convergir (ativar apos cluster SP subir)"
+        type: boolean
+        default: false
+
+jobs:
+  deploy-gitops:
+    uses: Forte-Tecnologias/forte-gitops/.github/workflows/reusable-build-and-deploy.yml@main
+    with:
+      app: webhook-broadcaster
+      env: prod
+      images_json: |
+        [
+          {
+            "component": "api",
+            "repo": "webhook-broadcaster",
+            "dockerfile": "Dockerfile",
+            "context": "."
+          }
+        ]
+      wait_rollout: ${{ inputs.wait_rollout }}
+    secrets:
+      REGISTRY_USERNAME: ${{ secrets.REGISTRY_USERNAME }}
+      REGISTRY_PASSWORD: ${{ secrets.REGISTRY_PASSWORD }}
+      GITOPS_PUSH_TOKEN: ${{ secrets.GITOPS_PUSH_TOKEN }}
+      ARGOCD_SERVER: ${{ secrets.ARGOCD_SERVER }}
+      ARGOCD_AUTH_TOKEN: ${{ secrets.ARGOCD_AUTH_TOKEN }}
