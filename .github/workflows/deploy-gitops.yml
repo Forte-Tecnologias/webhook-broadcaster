@@ -1,6 +1,6 @@
-name: Deploy via GitOps (build-0)
+name: Deploy via GitOps (registry.build-0)
 
-# Builda e publica webhook-broadcaster no registry.build-0 e atualiza forte-gitops.
+# Builda em ubuntu-latest (repo publico) e atualiza Forte-Tecnologias/forte-gitops.
 on:
   workflow_dispatch:
     inputs:
@@ -10,24 +10,63 @@ on:
         default: false
 
 jobs:
-  deploy-gitops:
-    uses: Forte-Tecnologias/forte-gitops/.github/workflows/reusable-build-and-deploy.yml@main
-    with:
-      app: webhook-broadcaster
-      env: prod
-      images_json: |
-        [
-          {
-            "component": "api",
-            "repo": "webhook-broadcaster",
-            "dockerfile": "Dockerfile",
-            "context": "."
-          }
-        ]
-      wait_rollout: ${{ inputs.wait_rollout }}
-    secrets:
-      REGISTRY_USERNAME: ${{ secrets.REGISTRY_USERNAME }}
-      REGISTRY_PASSWORD: ${{ secrets.REGISTRY_PASSWORD }}
-      GITOPS_PUSH_TOKEN: ${{ secrets.GITOPS_PUSH_TOKEN }}
-      ARGOCD_SERVER: ${{ secrets.ARGOCD_SERVER }}
-      ARGOCD_AUTH_TOKEN: ${{ secrets.ARGOCD_AUTH_TOKEN }}
+  build-and-deploy-gitops:
+    runs-on: ubuntu-latest
+    concurrency:
+      group: gitops-bump-webhook-broadcaster-prod
+      cancel-in-progress: false
+    steps:
+      - name: Checkout application
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Build and push image to registry.build-0
+        id: build
+        env:
+          REGISTRY: registry.build-0.fortetecnologias.com.br
+          REGISTRY_USERNAME: ${{ secrets.REGISTRY_USERNAME }}
+          REGISTRY_PASSWORD: ${{ secrets.REGISTRY_PASSWORD }}
+        run: |
+          SHORT_SHA="$(git rev-parse --short=12 HEAD)"
+          export IMAGE_TAG="sha-${SHORT_SHA}"
+          echo "image_tag=${IMAGE_TAG}" >> "${GITHUB_OUTPUT}"
+
+          DOCKER_CONFIG="$(mktemp -d)"
+          export DOCKER_CONFIG
+          trap 'rm -rf "${DOCKER_CONFIG}"' EXIT
+
+          printf '%s' "${REGISTRY_PASSWORD}" | docker login "${REGISTRY}" --username "${REGISTRY_USERNAME}" --password-stdin
+          REF="${REGISTRY}/webhook-broadcaster:${IMAGE_TAG}"
+          docker buildx build --pull --load --platform linux/amd64 -f Dockerfile -t "${REF}" .
+          for attempt in 1 2 3; do
+            if docker push "${REF}"; then break; fi
+            if [[ "${attempt}" -eq 3 ]]; then exit 1; fi
+            sleep 5
+          done
+
+      - name: Checkout forte-gitops
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Forte-Tecnologias/forte-gitops
+          ref: main
+          path: forte-gitops
+          token: ${{ secrets.GITOPS_PUSH_TOKEN }}
+
+      - name: Bump image tag in forte-gitops
+        working-directory: forte-gitops
+        env:
+          IMAGE_TAG: ${{ steps.build.outputs.image_tag }}
+        run: |
+          python3 scripts/bump-image-tag.py --app webhook-broadcaster --env prod --tag "${IMAGE_TAG}" --components api
+          git config user.name "forte-gitops-bot"
+          git config user.email "devops@fortetecnologias.com.br"
+          if git diff --quiet; then
+            echo "Nenhuma mudanca detectada."
+            exit 0
+          fi
+          git add "apps/webhook-broadcaster/overlays/prod/values.yaml"
+          git commit -m "deploy(webhook-broadcaster/prod): bump image to ${IMAGE_TAG}"
+          for attempt in 1 2 3; do
+            if git push origin main; then exit 0; fi
+            git pull --rebase origin main
+          done
+          exit 1
