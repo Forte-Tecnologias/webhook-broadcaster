@@ -1,4 +1,4 @@
-FROM oven/bun AS build
+FROM oven/bun:1.5.0-slim AS build
 
 WORKDIR /app
 
@@ -6,10 +6,9 @@ COPY ./index.ts ./index.ts
 
 ENV NODE_ENV=production
 
-RUN bun build \
-	--compile \
-	--minify-whitespace \
-	--minify-syntax \
+RUN bun compile \
+	--trim \
+	--production \
 	--outfile server \
 	index.ts
 
