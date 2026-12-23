@@ -9,10 +9,6 @@ on:
         type: boolean
         default: false
   workflow_call:
-    inputs:
-      wait_rollout:
-        type: boolean
-        default: false
 
 jobs:
   build-and-deploy-gitops:
