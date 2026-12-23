@@ -59,11 +59,11 @@ serve({
 
     const mainTargetUrl = mainTarget + url.search;
 
-    // we need to ignore host header to avoid issues
+    // host and x-forwarded-host name this service; targets that route by domain would answer 404
     const headersObj: Record<string, string> = {};
 
     for (const [key, value] of req.headers.entries()) {
-      if (key.toLowerCase() !== "host") {
+      if (!["host", "x-forwarded-host"].includes(key.toLowerCase())) {
         headersObj[key] = value;
       }
     }
@@ -88,9 +88,15 @@ serve({
           headers: headersObj,
           body,
           signal: AbortSignal.timeout(10_000),
-        }).catch((e) => {
-          console.error(`Failed to send to target ${targetUrl}:`, e);
-        });
+        })
+          .then((res) => {
+            if (!res.ok) {
+              console.error(`Target ${target} answered ${res.status} to ${req.method} ${pathname}`);
+            }
+          })
+          .catch((e) => {
+            console.error(`Failed to send to target ${target}:`, e);
+          });
       } catch (err) {
         console.error(`Error processing target ${target}:`, err);
       }
