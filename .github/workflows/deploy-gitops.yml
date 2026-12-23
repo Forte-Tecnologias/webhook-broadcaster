@@ -8,6 +8,7 @@ on:
         description: "Aguardar ArgoCD/Rollouts convergir (ativar apos cluster SP subir)"
         type: boolean
         default: false
+  workflow_call:
 
 jobs:
   build-and-deploy-gitops:
