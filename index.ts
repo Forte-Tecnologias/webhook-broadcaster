@@ -2,6 +2,7 @@ import { serve } from "bun";
 import { watch } from "fs";
 
 const PORT = Number(process.env.PORT) || 3000;
+const LOG_SUCCESS = process.env.LOG_SUCCESS === "1";
 
 type Routes = Record<string, Array<string>>;
 
@@ -93,6 +94,7 @@ serve({
             if (!res.ok) {
               console.error(`Target ${target} answered ${res.status} to ${req.method} ${pathname}`);
             }
+            void res.body?.cancel();
           })
           .catch((e) => {
             console.error(`Failed to send to target ${target}:`, e);
@@ -105,9 +107,15 @@ serve({
     try {
       const mainResponse = await mainPromise.promise;
 
-      console.log(
-        `Forwarded ${req.method} ${pathname} to ${mainTarget} → ${mainResponse.status}`
-      );
+      if (!mainResponse.ok) {
+        console.error(
+          `Main target ${mainTarget} answered ${mainResponse.status} to ${req.method} ${pathname}`
+        );
+      } else if (LOG_SUCCESS) {
+        console.log(
+          `Forwarded ${req.method} ${pathname} to ${mainTarget} → ${mainResponse.status}`
+        );
+      }
 
       return new Response(mainResponse.body, {
         status: mainResponse.status,
