@@ -1,5 +1,13 @@
 import { describe, expect, it } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "fs";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 
@@ -56,18 +64,39 @@ function collectStream(stream: ReadableStream<Uint8Array>): {
 }
 
 interface StartedBroadcaster {
+  dir: string;
+  routesPath: string;
   port: number;
+  getStdout: () => string;
   getStderr: () => string;
   stopAndCollect: () => Promise<{ stdout: string; stderr: string }>;
 }
 
+interface StartBroadcasterOptions {
+  beforeStart?: (dir: string) => void;
+}
+
+function cleanupTempDir(dir: string) {
+  try {
+    chmodSync(dir, 0o755);
+  } catch {
+    // Ignore if already removed or inaccessible.
+  }
+  rmSync(dir, { recursive: true, force: true });
+}
+
 async function startBroadcaster(
-  routes: Record<string, Array<string>>,
-  extraEnv: Record<string, string | undefined> = {}
+  routes: Record<string, Array<string>> | null,
+  extraEnv: Record<string, string | undefined> = {},
+  options: StartBroadcasterOptions = {}
 ): Promise<StartedBroadcaster> {
   const dir = mkdtempSync(join(tmpdir(), "whb-test-"));
+  const routesPath = join(dir, "routes.json");
   const port = getFreePort();
-  writeFileSync(join(dir, "routes.json"), JSON.stringify(routes));
+  if (routes !== null) {
+    writeFileSync(routesPath, JSON.stringify(routes));
+  }
+  options.beforeStart?.(dir);
 
   const env: Record<string, string | undefined> = {
     ...process.env,
@@ -110,18 +139,21 @@ async function startBroadcaster(
     proc.kill("SIGKILL");
     await proc.exited;
     await Promise.all([stdoutCollector.done, stderrCollector.done]);
-    rmSync(dir, { recursive: true, force: true });
+    cleanupTempDir(dir);
     throw new Error(`Broadcaster failed to start on :${port}: ${stderrCollector.getText()}`);
   }
 
   return {
+    dir,
+    routesPath,
     port,
+    getStdout: stdoutCollector.getText,
     getStderr: stderrCollector.getText,
     async stopAndCollect() {
       proc.kill("SIGTERM");
       await proc.exited;
       await Promise.all([stdoutCollector.done, stderrCollector.done]);
-      rmSync(dir, { recursive: true, force: true });
+      cleanupTempDir(dir);
       return {
         stdout: stdoutCollector.getText(),
         stderr: stderrCollector.getText(),
@@ -410,5 +442,385 @@ describe("webhook-broadcaster fan-out and logging", () => {
     expect(errOut.stderr).toContain("answered 500 to POST /webhook/fail");
     expect(errOut.stderr).toContain(`Failed to send to target http://127.0.0.1:${deadPort}/hook:`);
     expect(errOut.stderr).toContain("Main target request failed:");
+  });
+});
+
+describe("webhook-broadcaster config hot-reload and startup resilience", () => {
+  it("preserves last known good routes on malformed reload and recovers on valid reload", async () => {
+    const targetV1 = Bun.serve({
+      port: 0,
+      fetch: () => new Response("from-v1", { status: 200 }),
+    });
+    const targetV2 = Bun.serve({
+      port: 0,
+      fetch: () => new Response("from-v2", { status: 200 }),
+    });
+
+    let broadcaster: StartedBroadcaster | undefined;
+    try {
+      broadcaster = await startBroadcaster({
+        "/webhook/reload": [`http://127.0.0.1:${targetV1.port}/hook`],
+      });
+
+      const initialRes = await fetch(`http://127.0.0.1:${broadcaster.port}/webhook/reload`, {
+        method: "POST",
+        body: "ping",
+      });
+      expect(initialRes.status).toBe(200);
+      expect(await initialRes.text()).toBe("from-v1");
+
+      // Overwrite with invalid JSON: must log error and keep serving targetV1.
+      writeFileSync(broadcaster.routesPath, "{ malformed json");
+      const loggedMalformed = await waitUntil(
+        () =>
+          broadcaster!
+            .getStderr()
+            .includes("Failed to reload routes.json → keeping previous config"),
+        3_000
+      );
+      expect(loggedMalformed).toBe(true);
+
+      const afterMalformedRes = await fetch(
+        `http://127.0.0.1:${broadcaster.port}/webhook/reload`,
+        {
+          method: "POST",
+          body: "ping",
+        }
+      );
+      expect(afterMalformedRes.status).toBe(200);
+      expect(await afterMalformedRes.text()).toBe("from-v1");
+
+      // Overwrite with syntactically valid JSON but invalid schema: must still keep targetV1.
+      const prevErrCount = broadcaster
+        .getStderr()
+        .split("Failed to reload routes.json → keeping previous config").length;
+      writeFileSync(
+        broadcaster.routesPath,
+        JSON.stringify({ "/webhook/reload": "not-an-array" })
+      );
+      const loggedInvalidSchema = await waitUntil(
+        () =>
+          broadcaster!
+            .getStderr()
+            .split("Failed to reload routes.json → keeping previous config").length > prevErrCount,
+        3_000
+      );
+      expect(loggedInvalidSchema).toBe(true);
+
+      const afterInvalidSchemaRes = await fetch(
+        `http://127.0.0.1:${broadcaster.port}/webhook/reload`,
+        {
+          method: "POST",
+          body: "ping",
+        }
+      );
+      expect(afterInvalidSchemaRes.status).toBe(200);
+      expect(await afterInvalidSchemaRes.text()).toBe("from-v1");
+
+      // Valid reload must switch traffic to targetV2.
+      writeFileSync(
+        broadcaster.routesPath,
+        JSON.stringify({
+          "/webhook/reload": [`http://127.0.0.1:${targetV2.port}/hook`],
+        })
+      );
+
+      let switched = false;
+      for (let i = 0; i < 100; i++) {
+        const res = await fetch(`http://127.0.0.1:${broadcaster.port}/webhook/reload`, {
+          method: "POST",
+          body: "ping",
+        });
+        const text = await res.text();
+        if (res.status === 200 && text === "from-v2") {
+          switched = true;
+          break;
+        }
+        await Bun.sleep(25);
+      }
+      expect(switched).toBe(true);
+    } finally {
+      if (broadcaster) {
+        await broadcaster.stopAndCollect();
+      }
+      targetV1.stop(true);
+      targetV2.stop(true);
+    }
+  });
+
+  it("reloads config across repeated atomic renames and Kubernetes ConfigMap symlink swaps", async () => {
+    const targetA = Bun.serve({
+      port: 0,
+      fetch: () => new Response("target-a", { status: 200 }),
+    });
+    const targetB = Bun.serve({
+      port: 0,
+      fetch: () => new Response("target-b", { status: 200 }),
+    });
+    const targetC = Bun.serve({
+      port: 0,
+      fetch: () => new Response("target-c", { status: 200 }),
+    });
+
+    const waitForRouteBody = async (port: number, path: string, expected: string) => {
+      for (let i = 0; i < 100; i++) {
+        const res = await fetch(`http://127.0.0.1:${port}${path}`, {
+          method: "POST",
+          body: "probe",
+        });
+        const text = await res.text();
+        if (res.status === 200 && text === expected) {
+          return true;
+        }
+        await Bun.sleep(25);
+      }
+      return false;
+    };
+
+    let atomicBroadcaster: StartedBroadcaster | undefined;
+    let k8sBroadcaster: StartedBroadcaster | undefined;
+    try {
+      // 1. Repeated atomic renames (tmp file + renameSync over routes.json).
+      atomicBroadcaster = await startBroadcaster({
+        "/webhook/atomic": [`http://127.0.0.1:${targetA.port}/hook`],
+      });
+      expect(await waitForRouteBody(atomicBroadcaster.port, "/webhook/atomic", "target-a")).toBe(
+        true
+      );
+
+      const tmp1 = join(atomicBroadcaster.dir, "routes.json.tmp1");
+      writeFileSync(
+        tmp1,
+        JSON.stringify({ "/webhook/atomic": [`http://127.0.0.1:${targetB.port}/hook`] })
+      );
+      renameSync(tmp1, atomicBroadcaster.routesPath);
+      expect(await waitForRouteBody(atomicBroadcaster.port, "/webhook/atomic", "target-b")).toBe(
+        true
+      );
+
+      const tmp2 = join(atomicBroadcaster.dir, "routes.json.tmp2");
+      writeFileSync(
+        tmp2,
+        JSON.stringify({ "/webhook/atomic": [`http://127.0.0.1:${targetC.port}/hook`] })
+      );
+      renameSync(tmp2, atomicBroadcaster.routesPath);
+      expect(await waitForRouteBody(atomicBroadcaster.port, "/webhook/atomic", "target-c")).toBe(
+        true
+      );
+
+      // 2. Kubernetes ConfigMap symlink swap (routes.json -> ..data/routes.json, swap ..data).
+      k8sBroadcaster = await startBroadcaster(null, {}, {
+        beforeStart(dir) {
+          const v1Dir = join(dir, "..2026_01_01_00_00_01");
+          mkdirSync(v1Dir);
+          writeFileSync(
+            join(v1Dir, "routes.json"),
+            JSON.stringify({ "/webhook/k8s": [`http://127.0.0.1:${targetA.port}/hook`] })
+          );
+          symlinkSync("..2026_01_01_00_00_01", join(dir, "..data"));
+          symlinkSync("..data/routes.json", join(dir, "routes.json"));
+        },
+      });
+      expect(await waitForRouteBody(k8sBroadcaster.port, "/webhook/k8s", "target-a")).toBe(true);
+
+      const v2Dir = join(k8sBroadcaster.dir, "..2026_01_01_00_00_02");
+      mkdirSync(v2Dir);
+      writeFileSync(
+        join(v2Dir, "routes.json"),
+        JSON.stringify({ "/webhook/k8s": [`http://127.0.0.1:${targetB.port}/hook`] })
+      );
+      symlinkSync("..2026_01_01_00_00_02", join(k8sBroadcaster.dir, "..data_tmp"));
+      renameSync(join(k8sBroadcaster.dir, "..data_tmp"), join(k8sBroadcaster.dir, "..data"));
+      rmSync(join(k8sBroadcaster.dir, "..2026_01_01_00_00_01"), {
+        recursive: true,
+        force: true,
+      });
+
+      expect(await waitForRouteBody(k8sBroadcaster.port, "/webhook/k8s", "target-b")).toBe(true);
+    } finally {
+      if (atomicBroadcaster) {
+        await atomicBroadcaster.stopAndCollect();
+      }
+      if (k8sBroadcaster) {
+        await k8sBroadcaster.stopAndCollect();
+      }
+      targetA.stop(true);
+      targetB.stop(true);
+      targetC.stop(true);
+    }
+  });
+
+  it("starts cleanly without unhandled ENOENT when routes.json is missing on a read-only directory", async () => {
+    let broadcaster: StartedBroadcaster | undefined;
+    let output = { stdout: "", stderr: "" };
+    try {
+      broadcaster = await startBroadcaster(null, {}, {
+        beforeStart(dir) {
+          chmodSync(dir, 0o555);
+        },
+      });
+
+      const res = await fetch(`http://127.0.0.1:${broadcaster.port}/webhook/meta`, {
+        method: "POST",
+        body: "{}",
+      });
+      expect(res.status).toBe(404);
+      expect(await res.text()).toBe("Not Found");
+    } finally {
+      if (broadcaster) {
+        output = await broadcaster.stopAndCollect();
+      }
+    }
+
+    expect(output.stderr).toContain(
+      "Failed to create default routes.json → starting with empty config"
+    );
+  });
+});
+
+describe("webhook-broadcaster response headers and broadcasting", () => {
+  it("strips content-encoding and stale content-length on gzipped upstream responses", async () => {
+    const payload = JSON.stringify({
+      ok: true,
+      message: "compressed-upstream-response-".repeat(20),
+    });
+    const compressed = Bun.gzipSync(Buffer.from(payload));
+    expect(compressed.byteLength).toBeLessThan(Buffer.byteLength(payload));
+
+    const upstream = Bun.serve({
+      port: 0,
+      fetch: () =>
+        new Response(compressed, {
+          status: 200,
+          headers: {
+            "content-encoding": "gzip",
+            "content-length": String(compressed.byteLength),
+            "content-type": "application/json",
+            "x-upstream-id": "req-42",
+          },
+        }),
+    });
+
+    let broadcaster: StartedBroadcaster | undefined;
+    try {
+      broadcaster = await startBroadcaster({
+        "/webhook/gzip": [`http://127.0.0.1:${upstream.port}/hook`],
+      });
+
+      const res = await fetch(`http://127.0.0.1:${broadcaster.port}/webhook/gzip`, {
+        method: "POST",
+        headers: { "accept-encoding": "gzip" },
+        body: JSON.stringify({ event: "ping" }),
+      });
+
+      expect(res.status).toBe(200);
+      expect(res.headers.get("content-encoding")).toBeNull();
+      const contentLength = res.headers.get("content-length");
+      expect(
+        contentLength === null || contentLength === String(Buffer.byteLength(payload))
+      ).toBe(true);
+      expect(res.headers.get("content-type")).toBe("application/json");
+      expect(res.headers.get("x-upstream-id")).toBe("req-42");
+      expect(await res.text()).toBe(payload);
+    } finally {
+      if (broadcaster) {
+        await broadcaster.stopAndCollect();
+      }
+      upstream.stop(true);
+    }
+  });
+
+  it("broadcasts method, query string, body, and headers to primary and secondaries while stripping host and x-forwarded-host", async () => {
+    interface CapturedRequest {
+      method: string;
+      pathAndQuery: string;
+      body: string;
+      customSig: string | null;
+      xForwardedHost: string | null;
+      host: string | null;
+    }
+
+    const received: Record<string, CapturedRequest | undefined> = {};
+
+    const makeRecorder = (name: string, status: number, reply: string) =>
+      Bun.serve({
+        port: 0,
+        fetch: async (req) => {
+          const url = new URL(req.url);
+          received[name] = {
+            method: req.method,
+            pathAndQuery: url.pathname + url.search,
+            body: await req.text(),
+            customSig: req.headers.get("x-custom-sig"),
+            xForwardedHost: req.headers.get("x-forwarded-host"),
+            host: req.headers.get("host"),
+          };
+          return new Response(reply, {
+            status,
+            headers: { "x-primary-reply": "yes" },
+          });
+        },
+      });
+
+    const primary = makeRecorder("primary", 201, "created-primary");
+    const sec1 = makeRecorder("sec1", 200, "ignored-sec1");
+    const sec2 = makeRecorder("sec2", 202, "ignored-sec2");
+
+    let broadcaster: StartedBroadcaster | undefined;
+    try {
+      broadcaster = await startBroadcaster({
+        "/webhook/events": [
+          `http://127.0.0.1:${primary.port}/hook`,
+          `http://127.0.0.1:${sec1.port}/hook`,
+          `http://127.0.0.1:${sec2.port}/hook`,
+        ],
+      });
+
+      const payload = JSON.stringify({ event: "payment.paid", id: "evt_123" });
+      const res = await fetch(
+        `http://127.0.0.1:${broadcaster.port}/webhook/events?hub.mode=subscribe&token=abc`,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-custom-sig": "sha256=deadbeef",
+            "x-forwarded-host": "broadcaster.internal",
+          },
+          body: payload,
+        }
+      );
+
+      expect(res.status).toBe(201);
+      expect(res.headers.get("x-primary-reply")).toBe("yes");
+      expect(await res.text()).toBe("created-primary");
+
+      const allDelivered = await waitUntil(
+        () => Boolean(received.primary && received.sec1 && received.sec2),
+        3_000
+      );
+      expect(allDelivered).toBe(true);
+
+      for (const [name, server] of [
+        ["primary", primary],
+        ["sec1", sec1],
+        ["sec2", sec2],
+      ] as const) {
+        const cap = received[name];
+        expect(cap).toBeDefined();
+        expect(cap!.method).toBe("POST");
+        expect(cap!.pathAndQuery).toBe("/hook?hub.mode=subscribe&token=abc");
+        expect(cap!.body).toBe(payload);
+        expect(cap!.customSig).toBe("sha256=deadbeef");
+        expect(cap!.xForwardedHost).toBeNull();
+        expect(cap!.host).toBe(`127.0.0.1:${server.port}`);
+      }
+    } finally {
+      if (broadcaster) {
+        await broadcaster.stopAndCollect();
+      }
+      primary.stop(true);
+      sec1.stop(true);
+      sec2.stop(true);
+    }
   });
 });

@@ -1,44 +1,176 @@
 import { serve } from "bun";
-import { watch } from "fs";
+import { existsSync, watch, type FSWatcher } from "fs";
+import { readFile } from "fs/promises";
+import { basename, dirname, resolve } from "path";
 
 const PORT = Number(process.env.PORT) || 3000;
 const LOG_SUCCESS = process.env.LOG_SUCCESS === "1";
 
 type Routes = Record<string, Array<string>>;
 
-const routesFile = "./routes.json";
+const routesPath = resolve("./routes.json");
+const routesDir = dirname(routesPath);
+const routesName = basename(routesPath);
 
 let routes: Routes = {};
 
-async function loadConfig() {
-  try {
-    const file = Bun.file(routesFile);
-    if (await file.exists()) {
-      const data = await file.json();
-      routes = data;
-      console.log(`Loaded config with ${Object.keys(routes).length} route(s)`);
-      for (const [path, targets] of Object.entries(routes)) {
-        console.log(`  ${path} → ${targets.length} target(s)`);
-      }
-    } else {
-      routes = { "/webhook/meta": [] };
-      await Bun.write(routesFile, JSON.stringify(routes, null, 2));
-      console.log("Created empty routes.json");
+function isValidRoutes(value: unknown): value is Routes {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return false;
+  }
+  for (const targets of Object.values(value)) {
+    if (!Array.isArray(targets) || !targets.every((t) => typeof t === "string")) {
+      return false;
     }
-  } catch (e) {
-    console.error("Failed to load routes.json → using empty config", e);
-    routes = {};
+  }
+  return true;
+}
+
+function logLoadedRoutes(loaded: Routes) {
+  console.log(`Loaded config with ${Object.keys(loaded).length} route(s)`);
+  for (const [path, targets] of Object.entries(loaded)) {
+    console.log(`  ${path} → ${targets.length} target(s)`);
   }
 }
 
-await loadConfig();
+async function loadConfig(isInitial = false) {
+  try {
+    const raw = await readFile(routesPath, "utf8");
+    const data: unknown = JSON.parse(raw);
+    if (!isValidRoutes(data)) {
+      throw new Error("Invalid routes.json format: expected Record<string, string[]>");
+    }
+    routes = data;
+    logLoadedRoutes(routes);
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException)?.code;
+    if (isInitial && code === "ENOENT") {
+      const defaultRoutes: Routes = { "/webhook/meta": [] };
+      try {
+        await Bun.write(routesPath, JSON.stringify(defaultRoutes, null, 2));
+        routes = defaultRoutes;
+        console.log("Created empty routes.json");
+      } catch (writeErr) {
+        console.error(
+          "Failed to create default routes.json → starting with empty config",
+          writeErr
+        );
+      }
+      return;
+    }
 
-const watcher = watch(routesFile, async (eventType, filename) => {
-  if (eventType === "change") {
-    console.log("routes.json changed → reloading…");
-    await loadConfig();
+    console.error(
+      isInitial
+        ? "Failed to load routes.json → starting with empty config"
+        : "Failed to reload routes.json → keeping previous config",
+      e
+    );
   }
-});
+}
+
+await loadConfig(true);
+
+let dirWatcher: FSWatcher | null = null;
+let fileWatcher: FSWatcher | null = null;
+let reloadTimer: ReturnType<typeof setTimeout> | null = null;
+let reloadInFlight = false;
+let reloadQueued = false;
+
+const RELOAD_DEBOUNCE_MS = 25;
+
+async function runReload() {
+  if (reloadInFlight) {
+    reloadQueued = true;
+    return;
+  }
+  reloadInFlight = true;
+  try {
+    console.log("routes.json changed → reloading…");
+    await loadConfig(false);
+    if (!fileWatcher && existsSync(routesPath)) {
+      attachFileWatcher();
+    }
+  } finally {
+    reloadInFlight = false;
+    if (reloadQueued) {
+      reloadQueued = false;
+      void runReload();
+    }
+  }
+}
+
+function scheduleReload() {
+  if (reloadTimer) {
+    clearTimeout(reloadTimer);
+  }
+  reloadTimer = setTimeout(() => {
+    reloadTimer = null;
+    void runReload();
+  }, RELOAD_DEBOUNCE_MS);
+}
+
+function closeFileWatcher() {
+  if (fileWatcher) {
+    try {
+      fileWatcher.close();
+    } catch {
+      // Ignore close errors on already-closed watcher.
+    }
+    fileWatcher = null;
+  }
+}
+
+function attachFileWatcher() {
+  closeFileWatcher();
+  if (!existsSync(routesPath)) {
+    return;
+  }
+  try {
+    fileWatcher = watch(routesPath, (eventType) => {
+      if (eventType === "rename") {
+        attachFileWatcher();
+      }
+      if (eventType === "change" || eventType === "rename") {
+        scheduleReload();
+      }
+    });
+    fileWatcher.on("error", (e) => {
+      console.error("File watcher error on routes.json:", e);
+      closeFileWatcher();
+    });
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException)?.code;
+    if (code !== "ENOENT") {
+      console.error("Failed to watch routes.json:", e);
+    }
+  }
+}
+
+function startWatchers() {
+  try {
+    dirWatcher = watch(routesDir, (eventType, filename) => {
+      if (eventType !== "change" && eventType !== "rename") {
+        return;
+      }
+      if (filename && filename !== routesName && filename !== "..data") {
+        return;
+      }
+      if (eventType === "rename") {
+        attachFileWatcher();
+      }
+      scheduleReload();
+    });
+    dirWatcher.on("error", (e) => {
+      console.error("Directory watcher error for routes.json:", e);
+    });
+  } catch (e) {
+    console.error("Failed to watch routes.json directory:", e);
+  }
+
+  attachFileWatcher();
+}
+
+startWatchers();
 
 serve({
   port: PORT,
@@ -46,7 +178,7 @@ serve({
     const url = new URL(req.url);
     const pathname = url.pathname;
 
-    const targets = routes[pathname];
+    const targets = Object.hasOwn(routes, pathname) ? routes[pathname] : undefined;
     if (!targets || targets.length === 0) {
       return new Response("Not Found", { status: 404 });
     }
@@ -55,8 +187,6 @@ serve({
     if (!mainTarget) {
       return new Response("No main target", { status: 500 });
     }
-
-    const mainPromise = Promise.withResolvers<Response>();
 
     const mainTargetUrl = mainTarget + url.search;
 
@@ -71,16 +201,14 @@ serve({
 
     const body = req.body ? await req.blob() : undefined;
 
-    fetch(mainTargetUrl, {
+    const mainPromise = fetch(mainTargetUrl, {
       method: req.method,
       headers: headersObj,
       body,
       signal: AbortSignal.timeout(10_000),
-    })
-      .then((res) => mainPromise.resolve(res))
-      .catch((e) => mainPromise.reject(e));
+    });
 
-    targets.slice(1).forEach(async (target) => {
+    for (const target of targets.slice(1)) {
       try {
         const targetUrl = target + url.search;
 
@@ -102,10 +230,10 @@ serve({
       } catch (err) {
         console.error(`Error processing target ${target}:`, err);
       }
-    });
+    }
 
     try {
-      const mainResponse = await mainPromise.promise;
+      const mainResponse = await mainPromise;
 
       if (!mainResponse.ok) {
         console.error(
@@ -117,10 +245,14 @@ serve({
         );
       }
 
+      const responseHeaders = new Headers(mainResponse.headers);
+      responseHeaders.delete("content-encoding");
+      responseHeaders.delete("content-length");
+
       return new Response(mainResponse.body, {
         status: mainResponse.status,
         statusText: mainResponse.statusText,
-        headers: mainResponse.headers,
+        headers: responseHeaders,
       });
     } catch (e) {
       console.error("Main target request failed:", e);
@@ -132,12 +264,15 @@ serve({
 console.log(`Dynamic webhook broadcaster ready on :${PORT}`);
 console.log(`Edit routes.json → changes apply instantly (via fs.watch)`);
 
-process.on("SIGINT", () => {
-  watcher.close();
+function shutdown() {
+  if (reloadTimer) {
+    clearTimeout(reloadTimer);
+    reloadTimer = null;
+  }
+  dirWatcher?.close();
+  closeFileWatcher();
   process.exit();
-});
+}
 
-process.on("SIGTERM", () => {
-  watcher.close();
-  process.exit();
-});
+process.on("SIGINT", shutdown);
+process.on("SIGTERM", shutdown);

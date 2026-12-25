@@ -19,7 +19,6 @@ WORKDIR /app
 COPY --from=build /app/server server
 
 ENV NODE_ENV=production
-ENV NODE_TLS_REJECT_UNAUTHORIZED=0
 
 CMD ["./server"]
 
