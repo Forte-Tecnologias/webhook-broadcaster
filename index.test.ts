@@ -28,8 +28,36 @@ async function waitUntil(
   return predicate();
 }
 
+function collectStream(stream: ReadableStream<Uint8Array>): {
+  getText: () => string;
+  done: Promise<void>;
+} {
+  const decoder = new TextDecoder();
+  let text = "";
+  const done = (async () => {
+    const reader = stream.getReader();
+    try {
+      while (true) {
+        const { done: finished, value } = await reader.read();
+        if (finished) break;
+        if (value) {
+          text += decoder.decode(value, { stream: true });
+        }
+      }
+      text += decoder.decode();
+    } finally {
+      reader.releaseLock();
+    }
+  })();
+  return {
+    getText: () => text,
+    done,
+  };
+}
+
 interface StartedBroadcaster {
   port: number;
+  getStderr: () => string;
   stopAndCollect: () => Promise<{ stdout: string; stderr: string }>;
 }
 
@@ -60,6 +88,9 @@ async function startBroadcaster(
     stderr: "pipe",
   });
 
+  const stdoutCollector = collectStream(proc.stdout);
+  const stderrCollector = collectStream(proc.stderr);
+
   let ready = false;
   for (let i = 0; i < 100; i++) {
     try {
@@ -78,22 +109,23 @@ async function startBroadcaster(
   if (!ready) {
     proc.kill("SIGKILL");
     await proc.exited;
-    const stderr = await new Response(proc.stderr).text();
+    await Promise.all([stdoutCollector.done, stderrCollector.done]);
     rmSync(dir, { recursive: true, force: true });
-    throw new Error(`Broadcaster failed to start on :${port}: ${stderr}`);
+    throw new Error(`Broadcaster failed to start on :${port}: ${stderrCollector.getText()}`);
   }
 
   return {
     port,
+    getStderr: stderrCollector.getText,
     async stopAndCollect() {
       proc.kill("SIGTERM");
       await proc.exited;
-      const [stdout, stderr] = await Promise.all([
-        new Response(proc.stdout).text(),
-        new Response(proc.stderr).text(),
-      ]);
+      await Promise.all([stdoutCollector.done, stderrCollector.done]);
       rmSync(dir, { recursive: true, force: true });
-      return { stdout, stderr };
+      return {
+        stdout: stdoutCollector.getText(),
+        stderr: stderrCollector.getText(),
+      };
     },
   };
 }
@@ -131,24 +163,25 @@ describe("webhook-broadcaster fan-out and logging", () => {
       },
     });
 
-    const broadcaster = await startBroadcaster({
-      "/webhook/meta": [
-        `http://127.0.0.1:${primary.port}/hook`,
-        `http://127.0.0.1:${sec1.port}/hook`,
-        `http://127.0.0.1:${sec2.port}/hook`,
-      ],
-    });
-
+    let broadcaster: StartedBroadcaster | undefined;
     let capturedStdout = "";
     let capturedStderr = "";
     try {
+      broadcaster = await startBroadcaster({
+        "/webhook/meta": [
+          `http://127.0.0.1:${primary.port}/hook`,
+          `http://127.0.0.1:${sec1.port}/hook`,
+          `http://127.0.0.1:${sec2.port}/hook`,
+        ],
+      });
+
       let nextIndex = 0;
       const worker = async () => {
         while (true) {
           const i = nextIndex++;
           if (i >= TOTAL) break;
           const payload = JSON.stringify({ event: "message", seq: i });
-          const res = await fetch(`http://127.0.0.1:${broadcaster.port}/webhook/meta`, {
+          const res = await fetch(`http://127.0.0.1:${broadcaster!.port}/webhook/meta`, {
             method: "POST",
             headers: { "content-type": "application/json" },
             body: payload,
@@ -169,9 +202,11 @@ describe("webhook-broadcaster fan-out and logging", () => {
       expect(sec1Hits).toBe(TOTAL);
       expect(sec2Hits).toBe(TOTAL);
     } finally {
-      const output = await broadcaster.stopAndCollect();
-      capturedStdout = output.stdout;
-      capturedStderr = output.stderr;
+      if (broadcaster) {
+        const output = await broadcaster.stopAndCollect();
+        capturedStdout = output.stdout;
+        capturedStderr = output.stderr;
+      }
       primary.stop(true);
       sec1.stop(true);
       sec2.stop(true);
@@ -241,17 +276,18 @@ describe("webhook-broadcaster fan-out and logging", () => {
       () => secErrCancelled++
     );
 
-    const broadcaster = await startBroadcaster({
-      "/webhook/meta": [
-        `http://127.0.0.1:${primary.port}/hook`,
-        `http://127.0.0.1:${secOk.port}/hook`,
-        `http://127.0.0.1:${secErr.port}/hook`,
-      ],
-    });
-
+    let broadcaster: StartedBroadcaster | undefined;
     let capturedStdout = "";
     let capturedStderr = "";
     try {
+      broadcaster = await startBroadcaster({
+        "/webhook/meta": [
+          `http://127.0.0.1:${primary.port}/hook`,
+          `http://127.0.0.1:${secOk.port}/hook`,
+          `http://127.0.0.1:${secErr.port}/hook`,
+        ],
+      });
+
       for (let i = 0; i < COUNT; i++) {
         const res = await fetch(`http://127.0.0.1:${broadcaster.port}/webhook/meta`, {
           method: "POST",
@@ -273,9 +309,11 @@ describe("webhook-broadcaster fan-out and logging", () => {
       expect(secOkCancelled).toBe(COUNT);
       expect(secErrCancelled).toBe(COUNT);
     } finally {
-      const output = await broadcaster.stopAndCollect();
-      capturedStdout = output.stdout;
-      capturedStderr = output.stderr;
+      if (broadcaster) {
+        const output = await broadcaster.stopAndCollect();
+        capturedStdout = output.stdout;
+        capturedStderr = output.stderr;
+      }
       for (const timer of openTimers) clearTimeout(timer);
       primary.stop(true);
       secOk.stop(true);
@@ -289,9 +327,7 @@ describe("webhook-broadcaster fan-out and logging", () => {
 
     const nonOkErrors = capturedStderr
       .split("\n")
-      .filter((line) =>
-        line.includes(`answered 503 to POST /webhook/meta`)
-      );
+      .filter((line) => line.includes("answered 503 to POST /webhook/meta"));
     expect(nonOkErrors).toHaveLength(COUNT);
   });
 
@@ -306,23 +342,25 @@ describe("webhook-broadcaster fan-out and logging", () => {
     });
     const deadPort = getFreePort();
 
-    const optIn = await startBroadcaster(
-      {
-        "/webhook/ok": [`http://127.0.0.1:${primaryOk.port}/hook`],
-      },
-      { LOG_SUCCESS: "1" }
-    );
-    const errorsOnly = await startBroadcaster({
-      "/webhook/fail": [
-        `http://127.0.0.1:${primaryFail.port}/hook`,
-        `http://127.0.0.1:${deadPort}/hook`,
-      ],
-      "/webhook/down": [`http://127.0.0.1:${deadPort}/hook`],
-    });
-
+    let optIn: StartedBroadcaster | undefined;
+    let errorsOnly: StartedBroadcaster | undefined;
     let optInOut = { stdout: "", stderr: "" };
     let errOut = { stdout: "", stderr: "" };
     try {
+      optIn = await startBroadcaster(
+        {
+          "/webhook/ok": [`http://127.0.0.1:${primaryOk.port}/hook`],
+        },
+        { LOG_SUCCESS: "1" }
+      );
+      errorsOnly = await startBroadcaster({
+        "/webhook/fail": [
+          `http://127.0.0.1:${primaryFail.port}/hook`,
+          `http://127.0.0.1:${deadPort}/hook`,
+        ],
+        "/webhook/down": [`http://127.0.0.1:${deadPort}/hook`],
+      });
+
       for (let i = 0; i < 5; i++) {
         const res = await fetch(`http://127.0.0.1:${optIn.port}/webhook/ok`, {
           method: "POST",
@@ -346,11 +384,19 @@ describe("webhook-broadcaster fan-out and logging", () => {
       expect(downRes.status).toBe(502);
       expect(await downRes.text()).toBe("Main target down");
 
-      // Give the secondary network error promise a moment to log.
-      await Bun.sleep(150);
+      const secondaryFailureLine = `Failed to send to target http://127.0.0.1:${deadPort}/hook:`;
+      const loggedSecondaryFailure = await waitUntil(
+        () => errorsOnly!.getStderr().includes(secondaryFailureLine),
+        2_000
+      );
+      expect(loggedSecondaryFailure).toBe(true);
     } finally {
-      optInOut = await optIn.stopAndCollect();
-      errOut = await errorsOnly.stopAndCollect();
+      if (optIn) {
+        optInOut = await optIn.stopAndCollect();
+      }
+      if (errorsOnly) {
+        errOut = await errorsOnly.stopAndCollect();
+      }
       primaryOk.stop(true);
       primaryFail.stop(true);
     }

@@ -94,7 +94,7 @@ serve({
             if (!res.ok) {
               console.error(`Target ${target} answered ${res.status} to ${req.method} ${pathname}`);
             }
-            void res.body?.cancel();
+            return res.body?.cancel();
           })
           .catch((e) => {
             console.error(`Failed to send to target ${target}:`, e);
