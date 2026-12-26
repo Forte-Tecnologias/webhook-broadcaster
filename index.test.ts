@@ -77,11 +77,7 @@ interface StartBroadcasterOptions {
 }
 
 function cleanupTempDir(dir: string) {
-  try {
-    chmodSync(dir, 0o755);
-  } catch {
-    // Ignore if already removed or inaccessible.
-  }
+  chmodSync(dir, 0o755);
   rmSync(dir, { recursive: true, force: true });
 }
 
@@ -650,7 +646,8 @@ describe("webhook-broadcaster config hot-reload and startup resilience", () => {
     }
   });
 
-  it("starts cleanly without unhandled ENOENT when routes.json is missing on a read-only directory", async () => {
+  // Root bypasses directory mode bits, so chmod cannot reproduce a denied write.
+  it.skipIf(process.getuid?.() === 0)("starts cleanly without unhandled ENOENT when routes.json is missing on a read-only directory", async () => {
     let broadcaster: StartedBroadcaster | undefined;
     let output = { stdout: "", stderr: "" };
     try {
@@ -675,6 +672,7 @@ describe("webhook-broadcaster config hot-reload and startup resilience", () => {
     expect(output.stderr).toContain(
       "Failed to create default routes.json → starting with empty config"
     );
+    expect(output.stderr).not.toMatch(/ENOENT:|code: ["']ENOENT["']|unhandled/i);
   });
 });
 
