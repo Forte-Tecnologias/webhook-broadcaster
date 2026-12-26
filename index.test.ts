@@ -131,6 +131,42 @@ async function startBroadcaster(
 }
 
 describe("webhook-broadcaster fan-out and logging", () => {
+  it("keeps Connection: close on the client hop while forwarding the webhook signature", async () => {
+    const received = new Map<string, Headers>();
+    const target = Bun.serve({
+      port: 0,
+      fetch(req) {
+        received.set(new URL(req.url).pathname, req.headers);
+        return new Response("ok", {
+          headers: { Connection: "keep-alive", "Keep-Alive": "timeout=5" },
+        });
+      },
+    });
+    let broadcaster: StartedBroadcaster | undefined;
+    try {
+      const origin = `http://127.0.0.1:${target.port}`;
+      broadcaster = await startBroadcaster({
+        "/hook": [`${origin}/primary`, `${origin}/secondary`],
+      });
+      const res = await fetch(`http://127.0.0.1:${broadcaster.port}/hook`, {
+        method: "POST",
+        headers: { Connection: "close", "X-Hook-Signature": "demo" },
+        body: "ping",
+      });
+      expect(await res.text()).toBe("ok");
+      expect(res.headers.get("connection")).toBe("close");
+      expect(res.headers.has("keep-alive")).toBe(false);
+      expect(await waitUntil(() => received.size === 2)).toBe(true);
+      for (const headers of received.values()) {
+        expect(headers.get("connection")?.toLowerCase()).not.toBe("close");
+        expect(headers.get("x-hook-signature")).toBe("demo");
+      }
+    } finally {
+      await broadcaster?.stopAndCollect();
+      target.stop(true);
+    }
+  });
+
   it("suppresses routine success logs across 1,000 POST webhooks to 1 primary + 2 secondary 4 KB targets", async () => {
     const TOTAL = 1_000;
     const CONCURRENCY = 20;

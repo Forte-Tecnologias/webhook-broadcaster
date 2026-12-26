@@ -61,10 +61,11 @@ serve({
     const mainTargetUrl = mainTarget + url.search;
 
     // host and x-forwarded-host name this service; targets that route by domain would answer 404
+    // Connection applies only to the client hop. Let fetch manage each target connection.
     const headersObj: Record<string, string> = {};
 
     for (const [key, value] of req.headers.entries()) {
-      if (!["host", "x-forwarded-host"].includes(key.toLowerCase())) {
+      if (!["host", "x-forwarded-host", "connection", "keep-alive"].includes(key.toLowerCase())) {
         headersObj[key] = value;
       }
     }
@@ -106,6 +107,10 @@ serve({
 
     try {
       const mainResponse = await mainPromise.promise;
+
+      // Let Bun honor the client's close even when the target keeps its socket open.
+      mainResponse.headers.delete("connection");
+      mainResponse.headers.delete("keep-alive");
 
       if (!mainResponse.ok) {
         console.error(
