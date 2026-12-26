@@ -150,7 +150,7 @@ describe("webhook-broadcaster fan-out and logging", () => {
       });
       const res = await fetch(`http://127.0.0.1:${broadcaster.port}/hook`, {
         method: "POST",
-        headers: { Connection: "close", "X-Hook-Signature": "demo" },
+        headers: { Connection: "close", "Keep-Alive": "timeout=10", "X-Hook-Signature": "demo" },
         body: "ping",
       });
       expect(await res.text()).toBe("ok");
@@ -159,8 +159,41 @@ describe("webhook-broadcaster fan-out and logging", () => {
       expect(await waitUntil(() => received.size === 2)).toBe(true);
       for (const headers of received.values()) {
         expect(headers.get("connection")?.toLowerCase()).not.toBe("close");
+        expect(headers.has("keep-alive")).toBe(false);
         expect(headers.get("x-hook-signature")).toBe("demo");
       }
+    } finally {
+      await broadcaster?.stopAndCollect();
+      target.stop(true);
+    }
+  });
+
+  it("strips only the fields named by Connection on each hop", async () => {
+    const target = Bun.serve({
+      port: 0,
+      fetch(req) {
+        return new Response(req.headers.get("x-request-only") ?? "removed", {
+          headers: {
+            Connection: "keep-alive, , bad name, X-Ack:invalid, X-RePly-Only",
+            "X-Reply-Only": "local",
+            "X-Ack": req.headers.get("x-hook-signature") ?? "missing",
+          },
+        });
+      },
+    });
+    let broadcaster: StartedBroadcaster | undefined;
+    try {
+      broadcaster = await startBroadcaster({ "/hook": [`http://127.0.0.1:${target.port}/`] });
+      const res = await fetch(`http://127.0.0.1:${broadcaster.port}/hook`, {
+        headers: {
+          Connection: "keep-alive, X-Request-Only \t, , bad name, X-Hook-Signature:invalid",
+          "X-Request-Only": "local",
+          "X-Hook-Signature": "demo",
+        },
+      });
+      expect(await res.text()).toBe("removed");
+      expect(res.headers.has("x-reply-only")).toBe(false);
+      expect(res.headers.get("x-ack")).toBe("demo");
     } finally {
       await broadcaster?.stopAndCollect();
       target.stop(true);

@@ -40,6 +40,23 @@ const watcher = watch(routesFile, async (eventType, filename) => {
   }
 });
 
+const defaultConnectionFields = new Set(["connection", "keep-alive"]);
+const closeConnectionFields = new Set([...defaultConnectionFields, "close"]);
+
+function connectionFields(headers: Headers): ReadonlySet<string> {
+  const value = headers.get("connection");
+  if (!value || value === "keep-alive") return defaultConnectionFields;
+  if (value === "close") return closeConnectionFields;
+
+  const names = new Set(defaultConnectionFields);
+  for (const option of value.split(",")) {
+    // Only HTTP tokens surrounded by optional spaces or tabs are field names.
+    const name = /^[ \t]*([!#$%&'*+.^_`|~0-9A-Za-z-]+)[ \t]*$/.exec(option)?.[1];
+    if (name) names.add(name.toLowerCase());
+  }
+  return names;
+}
+
 serve({
   port: PORT,
   async fetch(req) {
@@ -63,9 +80,11 @@ serve({
     // host and x-forwarded-host name this service; targets that route by domain would answer 404
     // Connection applies only to the client hop. Let fetch manage each target connection.
     const headersObj: Record<string, string> = {};
+    const requestFields = connectionFields(req.headers);
 
     for (const [key, value] of req.headers.entries()) {
-      if (!["host", "x-forwarded-host", "connection", "keep-alive"].includes(key.toLowerCase())) {
+      const name = key.toLowerCase();
+      if (name !== "host" && name !== "x-forwarded-host" && !requestFields.has(name)) {
         headersObj[key] = value;
       }
     }
@@ -109,8 +128,9 @@ serve({
       const mainResponse = await mainPromise.promise;
 
       // Let Bun honor the client's close even when the target keeps its socket open.
-      mainResponse.headers.delete("connection");
-      mainResponse.headers.delete("keep-alive");
+      for (const name of connectionFields(mainResponse.headers)) {
+        mainResponse.headers.delete(name);
+      }
 
       if (!mainResponse.ok) {
         console.error(
